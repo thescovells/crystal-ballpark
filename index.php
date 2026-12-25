@@ -15,17 +15,18 @@ if (!function_exists('safe_redirect')) {
     }
 }
 
-// Handle single market creation (admin only)
+// Handle single market creation (workspace admin only)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_market'])) {
-    if ($current_user['role'] !== 'admin') {
-        safe_redirect("index.php?error=" . urlencode("Only administrators can create markets."));
+    require_csrf('index.php');
+    if (!$is_workspace_admin) {
+        safe_redirect("index.php?error=" . urlencode("Only workspace administrators can create markets."));
     }
 
     $question = trim($_POST['market_question'] ?? '');
     $category = trim($_POST['category'] ?? '');
     $outcomes = array_values(array_filter(array_map('trim', explode(',', $_POST['outcomes'] ?? ''))));
     $b_value = (int)($_POST['b_value'] ?? 100);
-    $user_id = $current_user['user_id'];
+    $creator_uid = (int)$current_user['user_id'];
 
     if (empty($question) || count($outcomes) < 2 || $b_value <= 0) {
         safe_redirect("index.php?tab=create&error=" . urlencode("Please provide a question, at least 2 outcomes, and a positive liquidity parameter."));
@@ -34,10 +35,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_market'])) {
     $cat_val = !empty($category) ? $category : null;
     $outstanding_shares = array_fill(0, count($outcomes), 0);
 
-    $stmt = $conn->prepare("INSERT INTO prdct_markets (creator_user_id, market_question, category, outcomes, b_value, outstanding_shares) VALUES (?, ?, ?, ?, ?, ?)");
+    $stmt = $conn->prepare("INSERT INTO prdct_markets (workspace_id, creator_user_id, market_question, category, outcomes, b_value, outstanding_shares) VALUES (?, ?, ?, ?, ?, ?, ?)");
     $outcomes_json = json_encode($outcomes);
     $shares_json = json_encode($outstanding_shares);
-    $stmt->bind_param("isssis", $user_id, $question, $cat_val, $outcomes_json, $b_value, $shares_json);
+    $stmt->bind_param("iisssis", $active_workspace_id, $creator_uid, $question, $cat_val, $outcomes_json, $b_value, $shares_json);
     $stmt->execute();
     $stmt->close();
 
@@ -48,17 +49,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_market'])) {
     safe_redirect($redirect_url);
 }
 
-// Handle batch / series market creation (admin only)
+// Handle batch / series market creation (workspace admin only)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_batch_markets'])) {
-    if ($current_user['role'] !== 'admin') {
-        safe_redirect("index.php?error=" . urlencode("Only administrators can create markets."));
+    require_csrf('index.php');
+    if (!$is_workspace_admin) {
+        safe_redirect("index.php?error=" . urlencode("Only workspace administrators can create markets."));
     }
 
     $category = trim($_POST['batch_category'] ?? '');
     $template = trim($_POST['batch_template'] ?? '');
     $items_raw = trim($_POST['batch_items'] ?? '');
     $b_value = max(1, (int)($_POST['batch_b_value'] ?? 100));
-    $user_id = $current_user['user_id'];
+    $creator_uid = (int)$current_user['user_id'];
 
     if (empty($category) || empty($template) || empty($items_raw)) {
         safe_redirect("index.php?tab=create&mode=batch&error=" . urlencode("Please provide a series category, a question template with {item}, and candidate items."));
@@ -80,10 +82,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_batch_markets'
     $shares_json = json_encode([0, 0]);
 
     $created_count = 0;
-    $stmt = $conn->prepare("INSERT INTO prdct_markets (creator_user_id, market_question, category, outcomes, b_value, outstanding_shares) VALUES (?, ?, ?, ?, ?, ?)");
+    $stmt = $conn->prepare("INSERT INTO prdct_markets (workspace_id, creator_user_id, market_question, category, outcomes, b_value, outstanding_shares) VALUES (?, ?, ?, ?, ?, ?, ?)");
     foreach ($items as $item) {
         $q = str_replace('{item}', $item, $template);
-        $stmt->bind_param("isssis", $user_id, $q, $category, $outcomes_json, $b_value, $shares_json);
+        $stmt->bind_param("iisssis", $active_workspace_id, $creator_uid, $q, $category, $outcomes_json, $b_value, $shares_json);
         if ($stmt->execute()) {
             $created_count++;
         }
@@ -122,25 +124,32 @@ if (isset($_GET['info'])) {
 // Active category filter
 $selected_category = trim($_GET['category'] ?? '');
 
-// Fetch unique categories and counts across open markets
+// Fetch unique categories and counts across open markets in this workspace
 $open_categories = [];
 try {
-    $cat_res = $conn->query("
+    $cat_stmt = $conn->prepare("
         SELECT category, COUNT(*) as count 
         FROM prdct_markets 
-        WHERE status = 'open' AND category IS NOT NULL AND category != '' 
+        WHERE workspace_id = ? AND status = 'open' AND category IS NOT NULL AND category != '' 
         GROUP BY category 
         ORDER BY count DESC, category ASC
     ");
-    if ($cat_res) {
+    if ($cat_stmt) {
+        $cat_stmt->bind_param("i", $active_workspace_id);
+        $cat_stmt->execute();
+        $cat_res = $cat_stmt->get_result();
         while ($row = $cat_res->fetch_assoc()) {
             $open_categories[] = $row;
         }
+        $cat_stmt->close();
     }
 } catch (Exception $e) {}
 
-// Fetch all open markets
-$open_markets_res = $conn->query("SELECT * FROM prdct_markets WHERE status = 'open' ORDER BY created_at DESC");
+// Fetch all open markets in this workspace
+$open_m_stmt = $conn->prepare("SELECT * FROM prdct_markets WHERE workspace_id = ? AND status = 'open' ORDER BY created_at DESC");
+$open_m_stmt->bind_param("i", $active_workspace_id);
+$open_m_stmt->execute();
+$open_markets_res = $open_m_stmt->get_result();
 $all_open_markets = [];
 $open_markets = [];
 while ($row = $open_markets_res->fetch_assoc()) {
@@ -149,15 +158,19 @@ while ($row = $open_markets_res->fetch_assoc()) {
         $open_markets[] = $row;
     }
 }
+$open_m_stmt->close();
 
-// Fetch active competitions for series badges and tournament banners
+// Fetch active competitions in this workspace
 $category_competitions = [];
 $active_series_comp = null;
 $featured_comp = null;
 try {
-    $comps_stmt = $conn->query("SELECT * FROM prdct_competitions WHERE status = 'active' ORDER BY created_at DESC");
+    $comps_stmt = $conn->prepare("SELECT * FROM prdct_competitions WHERE workspace_id = ? AND status = 'active' ORDER BY created_at DESC");
     if ($comps_stmt) {
-        while ($crow = $comps_stmt->fetch_assoc()) {
+        $comps_stmt->bind_param("i", $active_workspace_id);
+        $comps_stmt->execute();
+        $comps_res = $comps_stmt->get_result();
+        while ($crow = $comps_res->fetch_assoc()) {
             $cid = (int)($crow['competition_id'] ?? $crow['id'] ?? 0);
             $crow['competition_id'] = $cid;
             $crow['id'] = $cid;
@@ -172,6 +185,7 @@ try {
                 $active_series_comp = $crow;
             }
         }
+        $comps_stmt->close();
     }
 } catch (Exception $e) {}
 
@@ -218,16 +232,20 @@ if (!empty($selected_category) && !empty($open_markets)) {
     }
 }
 
-// Fetch resolved markets
-$resolved_markets_res = $conn->query("SELECT * FROM prdct_markets WHERE status = 'resolved' ORDER BY COALESCE(resolution_date, created_at) DESC");
+// Fetch resolved markets in this workspace
+$res_m_stmt = $conn->prepare("SELECT * FROM prdct_markets WHERE workspace_id = ? AND status = 'resolved' ORDER BY COALESCE(resolution_date, created_at) DESC");
+$res_m_stmt->bind_param("i", $active_workspace_id);
+$res_m_stmt->execute();
+$resolved_markets_res = $res_m_stmt->get_result();
 $resolved_markets = [];
 while ($row = $resolved_markets_res->fetch_assoc()) {
     if (empty($selected_category) || ($row['category'] ?? '') === $selected_category) {
         $resolved_markets[] = $row;
     }
 }
+$res_m_stmt->close();
 
-$is_admin = ($current_user['role'] === 'admin');
+$is_admin = $is_workspace_admin;
 ?>
 
 <div class="space-y-6">
@@ -601,6 +619,7 @@ $is_admin = ($current_user['role'] === 'admin');
 
                 <!-- MODE 1: Single Market Form -->
                 <form id="form-single-market" action="index.php" method="POST" class="space-y-5 text-sm">
+                    <?php echo csrf_field(); ?>
                     <input type="hidden" name="create_market" value="1">
 
                     <div>
@@ -643,6 +662,7 @@ $is_admin = ($current_user['role'] === 'admin');
 
                 <!-- MODE 2: Batch / Series Creator (Lineups, Nominees, Metric milestones) -->
                 <form id="form-batch-market" action="index.php" method="POST" class="space-y-5 text-sm hidden">
+                    <?php echo csrf_field(); ?>
                     <input type="hidden" name="create_batch_markets" value="1">
 
                     <div class="p-4 rounded-xl bg-indigo-50/70 border border-indigo-100 text-xs text-indigo-900 space-y-1">

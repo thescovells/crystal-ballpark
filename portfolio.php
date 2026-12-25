@@ -1,11 +1,7 @@
 <?php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-error_reporting(E_ALL);
+require_once 'header.php'; // Includes db_connect.php, lmsr.php, and session/user/workspace validation
 
-require_once 'header.php'; // Includes db_connect.php, lmsr.php, and session/user validation
-
-// Fetch all of the user's holdings, joined with market data
+// Fetch all of the user's holdings in the active workspace, joined with market data
 $stmt = $conn->prepare("
     SELECT
         p.market_id,
@@ -23,11 +19,11 @@ $stmt = $conn->prepare("
     JOIN
         prdct_markets m ON p.market_id = m.market_id
     WHERE
-        p.user_id = ? AND p.num_shares > 0
+        p.user_id = ? AND m.workspace_id = ? AND p.num_shares > 0
     ORDER BY
         m.created_at DESC, p.outcome_index ASC
 ");
-$stmt->bind_param("i", $user_id);
+$stmt->bind_param("ii", $user_id, $active_workspace_id);
 $stmt->execute();
 $result = $stmt->get_result();
 

@@ -11,10 +11,10 @@ require_once 'header.php';
                 <span>📘</span> User Guide &amp; Knowledge Base
             </div>
             <h1 class="text-3xl sm:text-5xl font-black tracking-tight leading-tight mb-4">
-                How does <span class="bg-clip-text text-transparent bg-gradient-to-r from-pink-300 to-amber-200">prdct</span> work?
+                How does <span class="bg-clip-text text-transparent bg-gradient-to-r from-pink-300 to-amber-200">Crystal Ballpark</span> work?
             </h1>
             <p class="text-sm sm:text-base text-indigo-100 leading-relaxed mb-6">
-                <strong>prdct</strong> is our team's collective intelligence platform. By forecasting project milestones, event lineups, and company questions with virtual credits, we turn distributed intuition into real-time, accurate probability signals.
+                <strong>Crystal Ballpark</strong> is our team's collective intelligence platform. By forecasting project milestones, event lineups, and company questions with virtual credits, we turn distributed intuition into real-time, accurate probability signals.
             </p>
             <div class="flex flex-wrap gap-3">
                 <a href="#quickstart" class="px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-white text-indigo-900 hover:bg-indigo-50 shadow-md transition inline-flex items-center gap-1.5">
@@ -155,7 +155,7 @@ require_once 'header.php';
                                 <div class="w-2.5 h-2.5 rounded-full bg-red-500"></div>
                                 <div class="w-2.5 h-2.5 rounded-full bg-yellow-500"></div>
                                 <div class="w-2.5 h-2.5 rounded-full bg-green-500"></div>
-                                <span class="font-mono text-[11px] text-gray-400 ml-2 hidden sm:inline">prdct &mdash; Forecast Action Console</span>
+                                <span class="font-mono text-[11px] text-gray-400 ml-2 hidden sm:inline">Crystal Ballpark &mdash; Forecast Action Console</span>
                             </div>
                             <span class="text-[10px] bg-indigo-900/80 text-indigo-300 font-semibold px-2 py-0.5 rounded">Live UI Preview</span>
                         </div>
@@ -450,7 +450,7 @@ require_once 'header.php';
                 <span>Got Questions?</span>
             </div>
             <h2 class="text-2xl sm:text-3xl font-extrabold text-gray-900">Frequently Asked Questions</h2>
-            <p class="text-sm text-gray-500 mt-1">Quick answers to common questions about using prdct.</p>
+            <p class="text-sm text-gray-500 mt-1">Quick answers to common questions about using Crystal Ballpark.</p>
         </div>
 
         <div class="divide-y divide-gray-200">

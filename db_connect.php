@@ -1,6 +1,6 @@
 <?php
 /**
- * PRDCT - Database Connection Manager
+ * Crystal Ballpark — Database Connection Manager
  * Automatically loads shared scovell.xyz DB credentials from ../api/db-config.php when present.
  * Optional standalone/local overrides can be placed in config.local.php (gitignored).
  */
@@ -31,7 +31,7 @@ $dbname     = defined('DB_NAME') ? DB_NAME : 'scovell';
 $conn = @new mysqli($servername, $username, $password, $dbname);
 
 if ($conn->connect_error) {
-    error_log("PRDCT DB Connection Failed: " . $conn->connect_error);
+    error_log("Crystal Ballpark DB Connection Failed: " . $conn->connect_error);
     die("Database connection failed. Please try again later.");
 }
 

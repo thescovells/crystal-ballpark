@@ -7,13 +7,13 @@
                 &middot; Code: GPL 3.0 &middot; Content: CC BY-SA 4.0
             </div>
             <div class="flex flex-wrap gap-4 uppercase tracking-wider text-[11px] font-semibold">
-                <a href="/prdct/about.php" class="hover:text-white">About</a>
-                <a href="/prdct/manual.php" class="hover:text-white">Manual</a>
-                <a href="/prdct/api.php" class="hover:text-white">API</a>
+                <a href="/crystal-ballpark/about.php" class="hover:text-white">About</a>
+                <a href="/crystal-ballpark/manual.php" class="hover:text-white">Manual</a>
+                <a href="/crystal-ballpark/api.php" class="hover:text-white">API</a>
                 <a href="/tools-database/" class="hover:text-white">All Tools</a>
-                <a href="/help.php?app=prdct" class="hover:text-white">Get Help</a>
+                <a href="/help.php?app=crystal-ballpark" class="hover:text-white">Get Help</a>
                 <a href="/privacy.php" class="hover:text-white">Privacy</a>
-                <a href="https://github.com/thescovells/prdct" target="_blank" rel="noopener noreferrer" class="text-[#ff4500] hover:text-white">GitHub</a>
+                <a href="https://github.com/thescovells/crystal-ballpark" target="_blank" rel="noopener noreferrer" class="text-[#ff4500] hover:text-white">GitHub</a>
             </div>
         </div>
     </footer>

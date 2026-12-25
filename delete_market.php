@@ -1,10 +1,5 @@
 <?php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-error_reporting(E_ALL);
-
-require_once 'db_connect.php';
-require_once __DIR__ . '/session_init.php';
+require_once __DIR__ . '/db_connect.php';
 
 // 1. Security and Input Validation
 if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !isset($_POST['delete_market'])) {
@@ -16,37 +11,33 @@ if (!isset($_SESSION['user_id'])) {
     exit();
 }
 
-$user_id = $_SESSION['user_id'];
+require_csrf('index.php');
+
+$user_id = (int)$_SESSION['user_id'];
+$active_workspace_id = cb_get_active_workspace_id($conn, $user_id);
 $market_id = isset($_POST['market_id']) ? (int)$_POST['market_id'] : 0;
 
 if ($market_id <= 0) {
     die("Invalid market specified.");
 }
 
-// Verify the current user is an admin
-$admin_check_stmt = $conn->prepare("SELECT role FROM prdct_users WHERE user_id = ?");
-$admin_check_stmt->bind_param("i", $user_id);
-$admin_check_stmt->execute();
-$result = $admin_check_stmt->get_result();
-$current_user_role = $result->num_rows > 0 ? $result->fetch_assoc()['role'] : 'user';
-$admin_check_stmt->close();
-
-if ($current_user_role !== 'admin') {
-    die("You are not authorized to perform this action.");
+// Verify the current user is a workspace admin
+if (!is_workspace_admin($conn, $user_id, $active_workspace_id)) {
+    die("You are not authorized to perform this action in this workspace.");
 }
 
 // 2. Database Transaction for Deletion & Safe Refunds
 $conn->begin_transaction();
 
 try {
-    // Lock the market row
-    $market_stmt = $conn->prepare("SELECT market_id, market_question FROM prdct_markets WHERE market_id = ? FOR UPDATE");
-    $market_stmt->bind_param("i", $market_id);
+    // Lock the market row (scoped to active workspace)
+    $market_stmt = $conn->prepare("SELECT market_id, market_question FROM prdct_markets WHERE market_id = ? AND workspace_id = ? FOR UPDATE");
+    $market_stmt->bind_param("ii", $market_id, $active_workspace_id);
     $market_stmt->execute();
     $market_res = $market_stmt->get_result();
 
     if ($market_res->num_rows === 0) {
-        throw new Exception("Market not found.");
+        throw new Exception("Market not found in this workspace.");
     }
     $market = $market_res->fetch_assoc();
     $market_question = $market['market_question'];
@@ -54,10 +45,10 @@ try {
 
     // Check if any trades were placed on this market
     $trades_check_stmt = $conn->prepare("
-        SELECT user_id, 
+        SELECT user_id,
                SUM(CASE WHEN trade_type = 'buy' THEN trade_cost ELSE -trade_cost END) AS net_spent
-        FROM prdct_trades 
-        WHERE market_id = ? 
+        FROM prdct_trades
+        WHERE market_id = ?
         GROUP BY user_id
     ");
     $trades_check_stmt->bind_param("i", $market_id);
@@ -71,10 +62,9 @@ try {
         $trader_id = (int)$refund_row['user_id'];
         $net_spent = (float)$refund_row['net_spent'];
 
-        // If user has a positive net spend on this market, refund it back to their wallet
         if ($net_spent > 0) {
-            $update_wallet_stmt = $conn->prepare("UPDATE prdct_wallets SET balance = balance + ? WHERE user_id = ?");
-            $update_wallet_stmt->bind_param("di", $net_spent, $trader_id);
+            $update_wallet_stmt = $conn->prepare("UPDATE prdct_wallets SET balance = balance + ? WHERE user_id = ? AND workspace_id = ?");
+            $update_wallet_stmt->bind_param("dii", $net_spent, $trader_id, $active_workspace_id);
             $update_wallet_stmt->execute();
             $update_wallet_stmt->close();
 
@@ -84,27 +74,27 @@ try {
     }
     $trades_check_stmt->close();
 
-    // Remove portfolios (shares held in this market)
+    // Remove portfolios
     $del_portfolios = $conn->prepare("DELETE FROM prdct_portfolios WHERE market_id = ?");
     $del_portfolios->bind_param("i", $market_id);
     $del_portfolios->execute();
     $del_portfolios->close();
 
-    // Remove trade logs for this market
+    // Remove trade logs
     $del_trades = $conn->prepare("DELETE FROM prdct_trades WHERE market_id = ?");
     $del_trades->bind_param("i", $market_id);
     $del_trades->execute();
     $del_trades->close();
 
     // Unlink any user proposals that resulted in this market
-    $unlink_proposals = $conn->prepare("UPDATE prdct_proposals SET created_market_id = NULL WHERE created_market_id = ?");
-    $unlink_proposals->bind_param("i", $market_id);
+    $unlink_proposals = $conn->prepare("UPDATE prdct_proposals SET created_market_id = NULL WHERE created_market_id = ? AND workspace_id = ?");
+    $unlink_proposals->bind_param("ii", $market_id, $active_workspace_id);
     $unlink_proposals->execute();
     $unlink_proposals->close();
 
     // Finally, delete the market itself
-    $del_market = $conn->prepare("DELETE FROM prdct_markets WHERE market_id = ?");
-    $del_market->bind_param("i", $market_id);
+    $del_market = $conn->prepare("DELETE FROM prdct_markets WHERE market_id = ? AND workspace_id = ?");
+    $del_market->bind_param("ii", $market_id, $active_workspace_id);
     $del_market->execute();
     $del_market->close();
 
@@ -117,7 +107,6 @@ try {
 
     header("Location: index.php?info=" . urlencode($msg));
     exit();
-
 } catch (Exception $e) {
     $conn->rollback();
     die("Error deleting market: " . htmlspecialchars($e->getMessage()));

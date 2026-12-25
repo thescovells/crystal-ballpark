@@ -1,10 +1,5 @@
 <?php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-error_reporting(E_ALL);
-
-require_once 'db_connect.php';
-require_once 'header.php'; // Contains session start and user validation
+require_once __DIR__ . '/header.php'; // Contains session start, workspace init, and user validation
 
 // Helper for clean redirects without output pollution
 if (!function_exists('safe_redirect')) {
@@ -17,52 +12,48 @@ if (!function_exists('safe_redirect')) {
     }
 }
 
-/** @var array<string, mixed> $current_user */
-global $current_user;
-if (!isset($current_user) || !is_array($current_user)) {
-    $uid = (int)($_SESSION['user_id'] ?? 0);
-    $u_stmt = $conn->prepare("SELECT * FROM prdct_users WHERE user_id = ?");
-    $u_stmt->bind_param("i", $uid);
-    $u_stmt->execute();
-    $current_user = $u_stmt->get_result()->fetch_assoc() ?: [];
-    $u_stmt->close();
-}
-
-// Double-check admin status
-if (($current_user['role'] ?? '') !== 'admin') {
+// Double-check workspace admin status
+if (!$is_workspace_admin) {
     safe_redirect("index.php");
 }
 
-// Handle adding funds to a user's wallet
+// Enforce CSRF on all state-changing POST requests in admin.php
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('admin.php');
+}
+
+// Handle adding funds to a workspace member's wallet
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_funds'])) {
     $user_to_update = (int)$_POST['user_id'];
     $amount_to_add = (float)$_POST['amount'];
 
-    if ($amount_to_add > 0) {
-        $update_wallet_stmt = $conn->prepare("UPDATE prdct_wallets SET balance = balance + ? WHERE user_id = ?");
-        $update_wallet_stmt->bind_param("di", $amount_to_add, $user_to_update);
+    if ($amount_to_add > 0 && is_workspace_member($conn, $user_to_update, $active_workspace_id)) {
+        cb_ensure_user_wallet($conn, $active_workspace_id, $user_to_update, (float)$active_workspace['default_balance']);
+        $update_wallet_stmt = $conn->prepare("UPDATE prdct_wallets SET balance = balance + ? WHERE user_id = ? AND workspace_id = ?");
+        $update_wallet_stmt->bind_param("dii", $amount_to_add, $user_to_update, $active_workspace_id);
         $update_wallet_stmt->execute();
         $update_wallet_stmt->close();
     }
 
-    // Redirect to the same tab after action
     safe_redirect("admin.php?tab=users");
 }
 
-// Handle updating a user's display name by admin
+// Handle updating a workspace member's display name by admin
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_user_name'])) {
     $user_to_update = (int)$_POST['user_id'];
     $new_name = trim($_POST['name'] ?? '');
 
-    $update_name_stmt = $conn->prepare("UPDATE prdct_users SET name = ? WHERE user_id = ?");
-    $update_name_stmt->bind_param("si", $new_name, $user_to_update);
-    $update_name_stmt->execute();
-    $update_name_stmt->close();
+    if (is_workspace_member($conn, $user_to_update, $active_workspace_id)) {
+        $update_name_stmt = $conn->prepare("UPDATE prdct_users SET name = ? WHERE user_id = ?");
+        $update_name_stmt->bind_param("si", $new_name, $user_to_update);
+        $update_name_stmt->execute();
+        $update_name_stmt->close();
+    }
 
     safe_redirect("admin.php?tab=users");
 }
 
-// Handle proposal approval & market launch
+// Handle proposal approval & market launch (scoped to active workspace)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_proposal'])) {
     $proposal_id = (int)$_POST['proposal_id'];
     $question = trim($_POST['market_question'] ?? '');
@@ -70,7 +61,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_proposal'])) 
     $b_value = max(1, (int)($_POST['b_value'] ?? 100));
     $feedback = trim($_POST['admin_feedback'] ?? '');
     
-    // Parse outcomes
     $outcomes_raw = explode(',', $_POST['outcomes'] ?? '');
     $outcomes = array_values(array_filter(array_map('trim', $outcomes_raw)));
     if (count($outcomes) < 2) {
@@ -82,50 +72,48 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_proposal'])) 
         $outcomes_json = json_encode($outcomes);
         $shares_json = json_encode(array_fill(0, count($outcomes), 0));
         
-        // Find proposal author to attribute creator
-        $creator_id = $current_user['user_id'];
-        $prop_query = $conn->prepare("SELECT user_id FROM prdct_proposals WHERE proposal_id = ?");
-        $prop_query->bind_param("i", $proposal_id);
+        // Verify proposal belongs to active workspace and find author
+        $prop_query = $conn->prepare("SELECT user_id FROM prdct_proposals WHERE proposal_id = ? AND workspace_id = ?");
+        $prop_query->bind_param("ii", $proposal_id, $active_workspace_id);
         $prop_query->execute();
         $prop_row = $prop_query->get_result()->fetch_assoc();
-        if ($prop_row && !empty($prop_row['user_id'])) {
-            $creator_id = (int)$prop_row['user_id'];
-        }
         $prop_query->close();
 
-        // Insert into prdct_markets
-        $create_stmt = $conn->prepare("INSERT INTO prdct_markets (creator_user_id, market_question, category, outcomes, b_value, outstanding_shares) VALUES (?, ?, ?, ?, ?, ?)");
-        $create_stmt->bind_param("isssis", $creator_id, $question, $cat_val, $outcomes_json, $b_value, $shares_json);
-        $create_stmt->execute();
-        $new_market_id = $create_stmt->insert_id;
-        $create_stmt->close();
+        if ($prop_row) {
+            $creator_id = !empty($prop_row['user_id']) ? (int)$prop_row['user_id'] : (int)$current_user['user_id'];
 
-        // Update proposal status
-        $fb_val = !empty($feedback) ? $feedback : null;
-        $upd_stmt = $conn->prepare("UPDATE prdct_proposals SET status = 'approved', created_market_id = ?, admin_feedback = ? WHERE proposal_id = ?");
-        $upd_stmt->bind_param("isi", $new_market_id, $fb_val, $proposal_id);
-        $upd_stmt->execute();
-        $upd_stmt->close();
+            $create_stmt = $conn->prepare("INSERT INTO prdct_markets (workspace_id, creator_user_id, market_question, category, outcomes, b_value, outstanding_shares) VALUES (?, ?, ?, ?, ?, ?, ?)");
+            $create_stmt->bind_param("iisssis", $active_workspace_id, $creator_id, $question, $cat_val, $outcomes_json, $b_value, $shares_json);
+            $create_stmt->execute();
+            $new_market_id = $create_stmt->insert_id;
+            $create_stmt->close();
+
+            $fb_val = !empty($feedback) ? $feedback : null;
+            $upd_stmt = $conn->prepare("UPDATE prdct_proposals SET status = 'approved', created_market_id = ?, admin_feedback = ? WHERE proposal_id = ? AND workspace_id = ?");
+            $upd_stmt->bind_param("isii", $new_market_id, $fb_val, $proposal_id, $active_workspace_id);
+            $upd_stmt->execute();
+            $upd_stmt->close();
+        }
     }
 
     safe_redirect("admin.php?tab=proposals&success=" . urlencode("Market successfully launched from proposal!"));
 }
 
-// Handle proposal rejection
+// Handle proposal rejection (scoped to active workspace)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['reject_proposal'])) {
     $proposal_id = (int)$_POST['proposal_id'];
     $feedback = trim($_POST['admin_feedback'] ?? '');
 
     $fb_val = !empty($feedback) ? $feedback : null;
-    $upd_stmt = $conn->prepare("UPDATE prdct_proposals SET status = 'rejected', admin_feedback = ? WHERE proposal_id = ?");
-    $upd_stmt->bind_param("si", $fb_val, $proposal_id);
+    $upd_stmt = $conn->prepare("UPDATE prdct_proposals SET status = 'rejected', admin_feedback = ? WHERE proposal_id = ? AND workspace_id = ?");
+    $upd_stmt->bind_param("sii", $fb_val, $proposal_id, $active_workspace_id);
     $upd_stmt->execute();
     $upd_stmt->close();
 
     safe_redirect("admin.php?tab=proposals&info=" . urlencode("Proposal marked as declined."));
 }
 
-// Handle creating a new competition
+// Handle creating a new competition (scoped to active workspace)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['create_competition']) || (isset($_POST['action']) && $_POST['action'] === 'create_competition'))) {
     try {
         $title = trim($_POST['title'] ?? '');
@@ -151,13 +139,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['create_competition']
 
         $c_stmt = $conn->prepare("
             INSERT INTO prdct_competitions 
-            (title, category, description, prize_1st, prize_2nd, prize_3rd, prizes_text, min_wager_credits, min_markets_count, starts_at, ends_at, status, created_by) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+            (workspace_id, title, category, description, prize_1st, prize_2nd, prize_3rd, prizes_text, min_wager_credits, min_markets_count, starts_at, ends_at, status, created_by) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
         ");
         if (!$c_stmt) {
             throw new Exception("Database prepare error: " . $conn->error);
         }
-        $c_stmt->bind_param("sssssssdissi", $title, $category, $description, $prize_1st, $prize_2nd, $prize_3rd, $prizes_text, $min_wager, $min_markets, $starts_at, $ends_at, $created_by);
+        $c_stmt->bind_param("isssssssdissi", $active_workspace_id, $title, $category, $description, $prize_1st, $prize_2nd, $prize_3rd, $prizes_text, $min_wager, $min_markets, $starts_at, $ends_at, $created_by);
 
         if (!$c_stmt->execute()) {
             throw new Exception("Database execute error: " . $c_stmt->error);
@@ -170,7 +158,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['create_competition']
     }
 }
 
-// Handle editing an existing competition
+// Handle editing an existing competition (scoped to active workspace)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['edit_competition']) || (isset($_POST['action']) && $_POST['action'] === 'edit_competition'))) {
     try {
         $comp_id = (int)($_POST['competition_id'] ?? $_POST['id'] ?? 0);
@@ -207,30 +195,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['edit_competition']) 
         $upd_stmt = $conn->prepare("
             UPDATE prdct_competitions 
             SET title = ?, category = ?, description = ?, prize_1st = ?, prize_2nd = ?, prize_3rd = ?, prizes_text = ?, min_wager_credits = ?, min_markets_count = ?, starts_at = ?, ends_at = ?, status = ?
-            WHERE competition_id = ?
+            WHERE competition_id = ? AND workspace_id = ?
         ");
         if (!$upd_stmt) {
             throw new Exception("Database prepare error: " . $conn->error);
         }
-        $upd_stmt->bind_param("sssssssdisssi", $title, $category, $description, $prize_1st, $prize_2nd, $prize_3rd, $prizes_text, $min_wager, $min_markets, $starts_at, $ends_at, $status, $comp_id);
+        $upd_stmt->bind_param("sssssssdisssii", $title, $category, $description, $prize_1st, $prize_2nd, $prize_3rd, $prizes_text, $min_wager, $min_markets, $starts_at, $ends_at, $status, $comp_id, $active_workspace_id);
 
         if (!$upd_stmt->execute()) {
             throw new Exception("Database execute error: " . $upd_stmt->error);
         }
         $upd_stmt->close();
-
-        // Keep legacy column names synchronized if they exist
-        try {
-            $col_chk = $conn->query("SHOW COLUMNS FROM `prdct_competitions` LIKE 'prize_first'");
-            if ($col_chk && $col_chk->num_rows > 0) {
-                $sync_stmt = $conn->prepare("UPDATE prdct_competitions SET prize_first = ?, prize_second = ?, prize_third = ?, prize_notes = ? WHERE competition_id = ?");
-                if ($sync_stmt) {
-                    $sync_stmt->bind_param("ssssi", $prize_1st, $prize_2nd, $prize_3rd, $prizes_text, $comp_id);
-                    $sync_stmt->execute();
-                    $sync_stmt->close();
-                }
-            }
-        } catch (Exception $e) {}
 
         safe_redirect("admin.php?tab=competitions&success=" . urlencode("Competition \"{$title}\" updated successfully!"));
     } catch (Exception $e) {
@@ -238,15 +213,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['edit_competition']) 
     }
 }
 
-// Handle updating competition status (complete or cancel)
+// Handle updating competition status (scoped to active workspace)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['update_competition_status']) || (isset($_POST['action']) && $_POST['action'] === 'update_competition_status'))) {
     try {
         $comp_id = (int)($_POST['competition_id'] ?? $_POST['id'] ?? 0);
         $status = $_POST['status'] ?? 'active';
         if ($comp_id > 0 && in_array($status, ['active', 'completed', 'cancelled'])) {
-            $upd_comp = $conn->prepare("UPDATE prdct_competitions SET status = ? WHERE competition_id = ?");
+            $upd_comp = $conn->prepare("UPDATE prdct_competitions SET status = ? WHERE competition_id = ? AND workspace_id = ?");
             if ($upd_comp) {
-                $upd_comp->bind_param("si", $status, $comp_id);
+                $upd_comp->bind_param("sii", $status, $comp_id, $active_workspace_id);
                 $upd_comp->execute();
                 $upd_comp->close();
             }
@@ -257,14 +232,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['update_competition_s
     }
 }
 
-// Handle deleting competition
+// Handle deleting competition (scoped to active workspace)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['delete_competition']) || (isset($_POST['action']) && $_POST['action'] === 'delete_competition'))) {
     try {
         $comp_id = (int)($_POST['competition_id'] ?? $_POST['id'] ?? 0);
         if ($comp_id > 0) {
-            $del_comp = $conn->prepare("DELETE FROM prdct_competitions WHERE competition_id = ?");
+            $del_comp = $conn->prepare("DELETE FROM prdct_competitions WHERE competition_id = ? AND workspace_id = ?");
             if ($del_comp) {
-                $del_comp->bind_param("i", $comp_id);
+                $del_comp->bind_param("ii", $comp_id, $active_workspace_id);
                 $del_comp->execute();
                 $del_comp->close();
             }
@@ -275,32 +250,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['delete_competition']
     }
 }
 
-// --- Data Fetching ---
+// --- Data Fetching (scoped to active workspace) ---
 
-// 1. Fetch all users and their wallet balances (for the first tab)
-/** @var list<array<string, mixed>> $all_users */
+// 1. Fetch workspace members and their workspace wallet balances
 $all_users = [];
-$users_query = "SELECT u.user_id, u.name, u.email, w.balance FROM prdct_users u JOIN prdct_wallets w ON u.user_id = w.user_id ORDER BY COALESCE(NULLIF(u.name, ''), u.email)";
-$users_result = $conn->query($users_query);
-if ($users_result) {
-    while ($row = $users_result->fetch_assoc()) {
-        $all_users[] = $row;
-    }
+$users_stmt = $conn->prepare("
+    SELECT u.user_id, u.name, u.email, COALESCE(w.balance, ?) AS balance
+    FROM prdct_workspace_members wm
+    JOIN prdct_users u ON wm.user_id = u.user_id
+    LEFT JOIN prdct_wallets w ON u.user_id = w.user_id AND w.workspace_id = wm.workspace_id
+    WHERE wm.workspace_id = ?
+    ORDER BY COALESCE(NULLIF(u.name, ''), u.email)
+");
+$ws_default_bal = (float)($active_workspace['default_balance'] ?? 1000.00);
+$users_stmt->bind_param("di", $ws_default_bal, $active_workspace_id);
+$users_stmt->execute();
+$users_result = $users_stmt->get_result();
+while ($row = $users_result->fetch_assoc()) {
+    $all_users[] = $row;
 }
+$users_stmt->close();
 
-// 1b. Fetch all proposals
+// 1b. Fetch workspace proposals
 $all_proposals = [];
 $pending_proposals = [];
 $reviewed_proposals = [];
 try {
-    $prop_res = $conn->query("
+    $prop_stmt = $conn->prepare("
         SELECT p.*, u.name as user_name, u.email as user_email, m.market_question as active_question 
         FROM prdct_proposals p 
         LEFT JOIN prdct_users u ON p.user_id = u.user_id 
         LEFT JOIN prdct_markets m ON p.created_market_id = m.market_id 
+        WHERE p.workspace_id = ?
         ORDER BY p.created_at DESC
     ");
-    if ($prop_res) {
+    if ($prop_stmt) {
+        $prop_stmt->bind_param("i", $active_workspace_id);
+        $prop_stmt->execute();
+        $prop_res = $prop_stmt->get_result();
         while ($row = $prop_res->fetch_assoc()) {
             $all_proposals[] = $row;
             if ($row['status'] === 'pending') {
@@ -309,34 +296,38 @@ try {
                 $reviewed_proposals[] = $row;
             }
         }
+        $prop_stmt->close();
     }
 } catch (Exception $e) {}
 
-// 1c. Fetch all competitions
+// 1c. Fetch workspace competitions
 $all_competitions = [];
 $comp_query_error = null;
 try {
-    $comp_res = $conn->query("SELECT * FROM prdct_competitions ORDER BY created_at DESC");
-    if ($comp_res) {
+    $comp_stmt = $conn->prepare("SELECT * FROM prdct_competitions WHERE workspace_id = ? ORDER BY created_at DESC");
+    if ($comp_stmt) {
+        $comp_stmt->bind_param("i", $active_workspace_id);
+        $comp_stmt->execute();
+        $comp_res = $comp_stmt->get_result();
+
         $cat_counts = [];
         try {
-            $mc_res = $conn->query("SELECT category, COUNT(*) as total, SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) as open_count FROM prdct_markets WHERE category IS NOT NULL AND category != '' GROUP BY category");
-            if ($mc_res) {
+            $mc_stmt = $conn->prepare("SELECT category, COUNT(*) as total, SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) as open_count FROM prdct_markets WHERE workspace_id = ? AND category IS NOT NULL AND category != '' GROUP BY category");
+            if ($mc_stmt) {
+                $mc_stmt->bind_param("i", $active_workspace_id);
+                $mc_stmt->execute();
+                $mc_res = $mc_stmt->get_result();
                 while ($mc = $mc_res->fetch_assoc()) {
                     $cat_counts[$mc['category']] = $mc;
                 }
+                $mc_stmt->close();
             }
         } catch (Exception $e) {}
 
         $users_map = [];
-        try {
-            $u_res = $conn->query("SELECT user_id, name, email FROM prdct_users");
-            if ($u_res) {
-                while ($u = $u_res->fetch_assoc()) {
-                    $users_map[(int)$u['user_id']] = $u;
-                }
-            }
-        } catch (Exception $e) {}
+        foreach ($all_users as $u) {
+            $users_map[(int)$u['user_id']] = $u;
+        }
 
         while ($row = $comp_res->fetch_assoc()) {
             $cid = (int)($row['competition_id'] ?? $row['id'] ?? 0);
@@ -357,6 +348,7 @@ try {
             
             $all_competitions[] = $row;
         }
+        $comp_stmt->close();
     } else {
         $comp_query_error = $conn->error;
     }
@@ -364,24 +356,26 @@ try {
     $comp_query_error = $e->getMessage();
 }
 
-// Fetch unique categories for competition creation
+// Fetch unique categories for competition creation (scoped to active workspace)
 $available_categories = [];
 try {
-    $cats_res = $conn->query("SELECT DISTINCT category FROM prdct_markets WHERE category IS NOT NULL AND category != '' ORDER BY category ASC");
-    if ($cats_res) {
+    $cats_stmt = $conn->prepare("SELECT DISTINCT category FROM prdct_markets WHERE workspace_id = ? AND category IS NOT NULL AND category != '' ORDER BY category ASC");
+    if ($cats_stmt) {
+        $cats_stmt->bind_param("i", $active_workspace_id);
+        $cats_stmt->execute();
+        $cats_res = $cats_stmt->get_result();
         while ($row = $cats_res->fetch_assoc()) {
             $available_categories[] = $row['category'];
         }
+        $cats_stmt->close();
     }
 } catch (Exception $e) {}
 
-// 2. Fetch all holdings data and process it
-/** @var array<int|string, array<string, mixed>> $holdings_by_user */
+// 2. Fetch all holdings data in active workspace
 $holdings_by_user = [];
-/** @var array<int|string, array<string, mixed>> $holdings_by_market */
 $holdings_by_market = [];
 
-$holdings_query = "
+$holdings_stmt = $conn->prepare("
     SELECT
         p.user_id,
         u.name as user_name,
@@ -397,18 +391,18 @@ $holdings_query = "
     JOIN
         prdct_markets m ON p.market_id = m.market_id
     WHERE
-        p.num_shares > 0.0001
+        m.workspace_id = ? AND p.num_shares > 0.0001
     ORDER BY
-        u.name, m.market_question, p.outcome_index;
-";
-
-$holdings_result = $conn->query($holdings_query);
+        u.name, m.market_question, p.outcome_index
+");
+$holdings_stmt->bind_param("i", $active_workspace_id);
+$holdings_stmt->execute();
+$holdings_result = $holdings_stmt->get_result();
 if ($holdings_result) {
     while ($row = $holdings_result->fetch_assoc()) {
         $outcomes_array = json_decode($row['outcomes'], true);
         $outcome_text = $outcomes_array[$row['outcome_index']] ?? 'Unknown Outcome';
 
-        // Structure for "By User" view
         $holdings_by_user[$row['user_id']]['user_name'] = $row['user_name'];
         $holdings_by_user[$row['user_id']]['markets'][$row['market_id']]['market_question'] = $row['market_question'];
         $holdings_by_user[$row['user_id']]['markets'][$row['market_id']]['holdings'][] = [
@@ -416,7 +410,6 @@ if ($holdings_result) {
             'shares' => $row['num_shares']
         ];
 
-        // Structure for "By Market" view
         $holdings_by_market[$row['market_id']]['market_question'] = $row['market_question'];
         $holdings_by_market[$row['market_id']]['users'][$row['user_id']]['user_name'] = $row['user_name'];
         $holdings_by_market[$row['market_id']]['users'][$row['user_id']]['holdings'][] = [
@@ -425,6 +418,7 @@ if ($holdings_result) {
         ];
     }
 }
+$holdings_stmt->close();
 
 ?>
 
@@ -508,6 +502,7 @@ if ($holdings_result) {
                             <tr>
                                 <td class="px-6 py-4 whitespace-nowrap">
                                     <form action="admin.php" method="POST" class="flex items-center space-x-2">
+                                        <?php echo csrf_field(); ?>
                                         <input type="hidden" name="user_id" value="<?php echo $user['user_id']; ?>">
                                         <input type="hidden" name="update_user_name" value="1">
                                         <div class="space-y-0.5">
@@ -530,6 +525,7 @@ if ($holdings_result) {
                                 <td class="px-6 py-4 whitespace-nowrap text-sm font-semibold text-gray-800"><?php echo number_format($user['balance'], 2); ?> Credits</td>
                                 <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
                                     <form action="admin.php" method="POST" class="inline-flex items-center">
+                                        <?php echo csrf_field(); ?>
                                         <input type="hidden" name="user_id" value="<?php echo $user['user_id']; ?>">
                                         <input type="number" name="amount" step="10" class="w-24 text-sm rounded-md border-gray-300" placeholder="Credits">
                                         <button type="submit" name="add_funds" class="ml-2 text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-md px-3 py-1">Grant Credits</button>
@@ -588,6 +584,7 @@ if ($holdings_result) {
 
                                     <!-- Editable Launch Form -->
                                     <form action="admin.php" method="POST" class="space-y-4">
+                                        <?php echo csrf_field(); ?>
                                         <input type="hidden" name="proposal_id" value="<?php echo $prop['proposal_id']; ?>">
 
                                         <div>
@@ -794,6 +791,7 @@ if ($holdings_result) {
                                             View Market &rarr;
                                         </a>
                                         <form action="delete_market.php" method="POST" onsubmit="return confirm('WARNING: Are you sure you want to permanently delete this market? Forecasters who placed bets will be refunded their credits.');" class="inline">
+                                            <?php echo csrf_field(); ?>
                                             <input type="hidden" name="market_id" value="<?php echo $market_id; ?>">
                                             <button type="submit" name="delete_market" class="text-xs font-semibold text-red-600 hover:text-red-800 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded-lg transition">
                                                 🗑️ Delete Market
@@ -840,6 +838,7 @@ if ($holdings_result) {
                     </div>
 
                     <form action="admin.php" method="POST" class="space-y-6">
+                        <?php echo csrf_field(); ?>
                         <input type="hidden" name="action" value="create_competition">
                         
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1019,6 +1018,7 @@ if ($holdings_result) {
 
                                         <?php if ($comp['status'] === 'active'): ?>
                                             <form action="admin.php" method="POST" class="inline">
+                                                <?php echo csrf_field(); ?>
                                                 <input type="hidden" name="action" value="update_competition_status">
                                                 <input type="hidden" name="competition_id" value="<?php echo $cid; ?>">
                                                 <input type="hidden" name="status" value="completed">
@@ -1027,6 +1027,7 @@ if ($holdings_result) {
                                                 </button>
                                             </form>
                                             <form action="admin.php" method="POST" class="inline">
+                                                <?php echo csrf_field(); ?>
                                                 <input type="hidden" name="action" value="update_competition_status">
                                                 <input type="hidden" name="competition_id" value="<?php echo $cid; ?>">
                                                 <input type="hidden" name="status" value="cancelled">
@@ -1036,6 +1037,7 @@ if ($holdings_result) {
                                             </form>
                                         <?php else: ?>
                                             <form action="admin.php" method="POST" class="inline">
+                                                <?php echo csrf_field(); ?>
                                                 <input type="hidden" name="action" value="update_competition_status">
                                                 <input type="hidden" name="competition_id" value="<?php echo $cid; ?>">
                                                 <input type="hidden" name="status" value="active">
@@ -1046,6 +1048,7 @@ if ($holdings_result) {
                                         <?php endif; ?>
 
                                         <form action="admin.php" method="POST" class="inline" onsubmit="return confirm('Are you sure you want to delete this competition? (Market trading history will not be affected).');">
+                                            <?php echo csrf_field(); ?>
                                             <input type="hidden" name="action" value="delete_competition">
                                             <input type="hidden" name="competition_id" value="<?php echo $cid; ?>">
                                             <button type="submit" class="p-2 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition" title="Delete Competition">
@@ -1080,6 +1083,7 @@ if ($holdings_result) {
         </div>
         
         <form action="admin.php" method="POST" class="p-6 space-y-6">
+            <?php echo csrf_field(); ?>
             <input type="hidden" name="action" value="edit_competition">
             <input type="hidden" name="competition_id" id="edit_comp_id" value="">
 

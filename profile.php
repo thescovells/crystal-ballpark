@@ -1,12 +1,5 @@
 <?php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-error_reporting(E_ALL);
-
-require_once 'db_connect.php';
-if (session_status() === PHP_SESSION_NONE) {
-    require_once __DIR__ . '/session_init.php';
-}
+require_once __DIR__ . '/db_connect.php';
 
 // Redirect to login if unauthenticated
 if (!isset($_SESSION['user_id'])) {
@@ -20,6 +13,7 @@ $error_msg = null;
 
 // Handle display name update
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'update_profile') {
+    require_csrf('profile.php');
     $raw_name = trim($_POST['name'] ?? '');
     
     if (mb_strlen($raw_name) > 100) {
@@ -103,6 +97,7 @@ $member_since = !empty($current_user['created_at']) ? date('M d, Y', strtotime($
                 </div>
 
                 <form action="profile.php" method="POST" class="p-6 space-y-6">
+                    <?php echo csrf_field(); ?>
                     <input type="hidden" name="action" value="update_profile">
 
                     <!-- Display Name Field -->
@@ -195,10 +190,15 @@ $member_since = !empty($current_user['created_at']) ? date('M d, Y', strtotime($
                 
                 <div class="space-y-4">
                     <div class="flex items-center justify-between pb-3 border-b border-gray-100">
-                        <span class="text-sm text-gray-500">Account Type</span>
-                        <?php if ($current_user['role'] === 'admin'): ?>
+                        <span class="text-sm text-gray-500">Active Workspace</span>
+                        <span class="text-sm font-semibold text-gray-800 truncate max-w-[150px]"><?php echo htmlspecialchars($active_workspace['name']); ?></span>
+                    </div>
+
+                    <div class="flex items-center justify-between pb-3 border-b border-gray-100">
+                        <span class="text-sm text-gray-500">Workspace Role</span>
+                        <?php if ($is_workspace_admin): ?>
                             <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-100 text-purple-800">
-                                Administrator
+                                Workspace Admin
                             </span>
                         <?php else: ?>
                             <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-100 text-blue-800">

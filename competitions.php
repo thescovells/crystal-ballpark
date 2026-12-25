@@ -1,16 +1,13 @@
 <?php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-error_reporting(E_ALL);
+require_once 'header.php'; // Includes db_connect.php, lmsr.php, session, workspace, navigation
 
-require_once 'header.php'; // Includes db_connect.php, lmsr.php, session, navigation
-
-// 1. Fetch all competitions
+// 1. Fetch all competitions in the active workspace
 $all_competitions = [];
 $comp_query_error = null;
 try {
-    $comps_res = $conn->query("
+    $comps_stmt = $conn->prepare("
         SELECT * FROM prdct_competitions 
+        WHERE workspace_id = ?
         ORDER BY 
             CASE 
                 WHEN status = 'active' THEN 1 
@@ -19,14 +16,22 @@ try {
             END,
             created_at DESC
     ");
-    if ($comps_res) {
+    if ($comps_stmt) {
+        $comps_stmt->bind_param("i", $active_workspace_id);
+        $comps_stmt->execute();
+        $comps_res = $comps_stmt->get_result();
+
         $cat_counts = [];
         try {
-            $mc_res = $conn->query("SELECT category, COUNT(*) as total, SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) as open_count FROM prdct_markets WHERE category IS NOT NULL AND category != '' GROUP BY category");
-            if ($mc_res) {
+            $mc_stmt = $conn->prepare("SELECT category, COUNT(*) as total, SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) as open_count FROM prdct_markets WHERE workspace_id = ? AND category IS NOT NULL AND category != '' GROUP BY category");
+            if ($mc_stmt) {
+                $mc_stmt->bind_param("i", $active_workspace_id);
+                $mc_stmt->execute();
+                $mc_res = $mc_stmt->get_result();
                 while ($mc = $mc_res->fetch_assoc()) {
                     $cat_counts[$mc['category']] = $mc;
                 }
+                $mc_stmt->close();
             }
         } catch (Exception $e) {}
 
@@ -45,6 +50,7 @@ try {
             
             $all_competitions[] = $row;
         }
+        $comps_stmt->close();
     } else {
         $comp_query_error = $conn->error;
     }
@@ -92,14 +98,14 @@ if ($current_comp) {
     $min_wager = (float)$current_comp['min_wager_credits'];
     $min_markets = (int)$current_comp['min_markets_count'];
 
-    // Fetch all markets in this series
+    // Fetch all markets in this series (scoped to active workspace)
     $markets_stmt = $conn->prepare("
         SELECT market_id, market_question, outcomes, outstanding_shares, b_value, status, winning_outcome_index, invalidated_outcomes, created_at, category
         FROM prdct_markets
-        WHERE category = ?
+        WHERE workspace_id = ? AND category = ?
         ORDER BY CASE WHEN status = 'open' THEN 1 ELSE 2 END, created_at DESC
     ");
-    $markets_stmt->bind_param("s", $cat);
+    $markets_stmt->bind_param("is", $active_workspace_id, $cat);
     $markets_stmt->execute();
     $markets_res = $markets_stmt->get_result();
 
@@ -121,23 +127,25 @@ if ($current_comp) {
     }
     $markets_stmt->close();
 
-    // Fetch all trades in this series within competition window
+    // Fetch all trades in this series within competition window (scoped to active workspace)
     $trades_sql = "
-        SELECT t.user_id, u.name as user_name, u.email as user_email, u.role as user_role,
+        SELECT t.user_id, u.name as user_name, u.email as user_email, COALESCE(wm.role, 'member') as user_role,
                t.market_id, t.outcome_index, t.num_shares, t.trade_type, t.trade_cost, t.trade_time
         FROM prdct_trades t
         JOIN prdct_markets m ON t.market_id = m.market_id
         JOIN prdct_users u ON t.user_id = u.user_id
-        WHERE m.category = ?
+        LEFT JOIN prdct_workspace_members wm ON wm.user_id = u.user_id AND wm.workspace_id = m.workspace_id
+        WHERE m.workspace_id = ?
+          AND m.category = ?
           AND t.trade_time >= ?
     ";
     if (!empty($ends_at) && $current_comp['status'] !== 'active') {
         $trades_sql .= " AND t.trade_time <= ?";
         $trades_stmt = $conn->prepare($trades_sql);
-        $trades_stmt->bind_param("sss", $cat, $starts_at, $ends_at);
+        $trades_stmt->bind_param("isss", $active_workspace_id, $cat, $starts_at, $ends_at);
     } else {
         $trades_stmt = $conn->prepare($trades_sql);
-        $trades_stmt->bind_param("ss", $cat, $starts_at);
+        $trades_stmt->bind_param("iss", $active_workspace_id, $cat, $starts_at);
     }
     $trades_stmt->execute();
     $trades_res = $trades_stmt->get_result();
@@ -348,7 +356,7 @@ if ($current_comp) {
             <p class="text-sm text-gray-500 max-w-md mx-auto mb-6">
                 Administrators can launch series-based competitions to let users compete for prizes on specific market categories.
             </p>
-            <?php if (isset($_SESSION['user_id']) && ($_SESSION['user_role'] ?? '') === 'admin'): ?>
+            <?php if ($is_workspace_admin): ?>
                 <a href="admin.php?tab=competitions" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition">
                     <span>⚙️ Create Competition in Admin</span>
                 </a>
@@ -386,7 +394,7 @@ if ($current_comp) {
                         <?php echo count($series_markets); ?> Markets Included
                     </span>
 
-                    <?php if (($current_user['role'] ?? '') === 'admin'): ?>
+                    <?php if ($is_workspace_admin): ?>
                         <a href="admin.php?tab=competitions&edit_comp_id=<?php echo (int)($current_comp['competition_id'] ?? $current_comp['id'] ?? 0); ?>" class="px-3 py-1 rounded-full text-xs font-bold bg-white/10 hover:bg-white/20 text-white border border-white/20 transition flex items-center gap-1.5 ml-auto">
                             <span>✏️ Edit Competition (Admin)</span>
                         </a>

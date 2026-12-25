@@ -31,7 +31,10 @@ if ($token_result->num_rows > 0) {
     }
 
     session_regenerate_id(true);
-    $_SESSION['user_id'] = (int)$token_data['user_id'];
+    $uid = (int)$token_data['user_id'];
+    $_SESSION['user_id'] = $uid;
+    // Initialize/validate active workspace & wallet for this user
+    cb_init_workspace($conn, $uid);
 
     header("Location: index.php");
     exit();

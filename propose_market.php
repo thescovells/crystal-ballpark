@@ -1,12 +1,5 @@
 <?php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-error_reporting(E_ALL);
-
-require_once 'db_connect.php';
-if (session_status() === PHP_SESSION_NONE) {
-    require_once __DIR__ . '/session_init.php';
-}
+require_once __DIR__ . '/db_connect.php';
 
 if (!isset($_SESSION['user_id'])) {
     header("Location: login.php");
@@ -14,11 +7,13 @@ if (!isset($_SESSION['user_id'])) {
 }
 
 $user_id = (int)$_SESSION['user_id'];
+$active_workspace_id = cb_get_active_workspace_id($conn, $user_id);
 $success_msg = null;
 $error_msg = null;
 
 // Handle proposal submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_proposal'])) {
+    require_csrf('propose_market.php');
     $question = trim($_POST['market_question'] ?? '');
     $category = trim($_POST['category'] ?? '');
     $outcome_type = $_POST['outcome_type'] ?? 'binary';
@@ -38,11 +33,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_proposal'])) {
     } else {
         $cat_val = !empty($category) ? $category : null;
         $outcomes_json = json_encode($outcomes);
-        $stmt = $conn->prepare("INSERT INTO prdct_proposals (user_id, category, market_question, outcomes, rationale, status) VALUES (?, ?, ?, ?, ?, 'pending')");
-        $stmt->bind_param("issss", $user_id, $cat_val, $question, $outcomes_json, $rationale);
+        $stmt = $conn->prepare("INSERT INTO prdct_proposals (workspace_id, user_id, category, market_question, outcomes, rationale, status) VALUES (?, ?, ?, ?, ?, ?, 'pending')");
+        $stmt->bind_param("iissss", $active_workspace_id, $user_id, $cat_val, $question, $outcomes_json, $rationale);
         
         if ($stmt->execute()) {
-            $success_msg = "Your market proposal has been submitted! Administrators will review and launch it.";
+            $success_msg = "Your market proposal has been submitted! Workspace administrators will review and launch it.";
         } else {
             $error_msg = "Failed to submit proposal: " . $conn->error;
         }
@@ -52,27 +47,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_proposal'])) {
 
 require_once 'header.php';
 
-// Fetch distinct categories for suggestions
+// Fetch distinct categories for suggestions (scoped to active workspace)
 $existing_categories = [];
 try {
-    $c_res = $conn->query("SELECT DISTINCT category FROM prdct_markets WHERE category IS NOT NULL AND category != '' UNION SELECT DISTINCT category FROM prdct_proposals WHERE category IS NOT NULL AND category != '' ORDER BY category ASC");
-    if ($c_res) {
+    $c_stmt = $conn->prepare("SELECT DISTINCT category FROM prdct_markets WHERE workspace_id = ? AND category IS NOT NULL AND category != '' UNION SELECT DISTINCT category FROM prdct_proposals WHERE workspace_id = ? AND category IS NOT NULL AND category != '' ORDER BY category ASC");
+    if ($c_stmt) {
+        $c_stmt->bind_param("ii", $active_workspace_id, $active_workspace_id);
+        $c_stmt->execute();
+        $c_res = $c_stmt->get_result();
         while ($row = $c_res->fetch_assoc()) {
             $existing_categories[] = $row['category'];
         }
+        $c_stmt->close();
     }
 } catch (Exception $e) {}
 
-// Fetch user's proposals
+// Fetch user's proposals in active workspace
 $my_proposals = [];
 $prop_stmt = $conn->prepare("
     SELECT p.*, m.status as market_status 
     FROM prdct_proposals p 
     LEFT JOIN prdct_markets m ON p.created_market_id = m.market_id 
-    WHERE p.user_id = ? 
+    WHERE p.user_id = ? AND p.workspace_id = ?
     ORDER BY p.created_at DESC
 ");
-$prop_stmt->bind_param("i", $user_id);
+$prop_stmt->bind_param("ii", $user_id, $active_workspace_id);
 $prop_stmt->execute();
 $prop_res = $prop_stmt->get_result();
 while ($row = $prop_res->fetch_assoc()) {
@@ -126,6 +125,7 @@ $prop_stmt->close();
         </div>
 
         <form action="propose_market.php" method="POST" class="p-6 space-y-6">
+            <?php echo csrf_field(); ?>
             <!-- Market Question -->
             <div>
                 <label for="market_question" class="block text-sm font-semibold text-gray-800 mb-1">

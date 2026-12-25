@@ -2,6 +2,9 @@
 require_once __DIR__ . '/db_connect.php';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['email'])) {
+    require_csrf('login.php');
+    cb_ensure_schema_upgrades($conn);
+
     $email = filter_var(trim((string)$_POST['email']), FILTER_VALIDATE_EMAIL);
     if (!$email) {
         header("Location: login.php?error=" . urlencode("Please enter a valid email address."));
@@ -31,10 +34,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['email'])) {
         $user_id = (int)$new_user_stmt->insert_id;
         $new_user_stmt->close();
 
-        $new_wallet_stmt = $conn->prepare("INSERT INTO prdct_wallets (user_id) VALUES (?)");
-        $new_wallet_stmt->bind_param("i", $user_id);
-        $new_wallet_stmt->execute();
-        $new_wallet_stmt->close();
+        // Provision personal workspace + workspace-scoped wallet immediately
+        cb_init_workspace($conn, $user_id);
     }
     $user_stmt->close();
 
@@ -54,9 +55,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['email'])) {
     $login_link = "{$protocol}://{$host}{$path}/login_verify.php?token=" . urlencode($token);
 
     $to = $email;
-    $subject = "Your PRDCT Magic Login Link";
-    $message = "Click this link to log in to PRDCT on scovell.xyz:\n\n{$login_link}\n\nThis link is valid for 15 minutes.";
-    $headers = "From: PRDCT <no-reply@scovell.xyz>\r\n" .
+    $subject = "Your Crystal Ballpark Magic Login Link";
+    $message = "Click this link to log in to Crystal Ballpark on scovell.xyz:\n\n{$login_link}\n\nThis link is valid for 15 minutes.";
+    $headers = "From: Crystal Ballpark <no-reply@scovell.xyz>\r\n" .
                "Reply-To: no-reply@scovell.xyz\r\n" .
                "X-Mailer: PHP/" . phpversion();
 

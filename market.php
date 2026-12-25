@@ -1,12 +1,6 @@
 <?php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-error_reporting(E_ALL);
-
-require_once 'db_connect.php';
-require_once 'lmsr.php';
-
-require_once __DIR__ . '/session_init.php';
+require_once __DIR__ . '/db_connect.php';
+require_once __DIR__ . '/lmsr.php';
 
 // Ensure reasoning column exists if not present (safe migration helper)
 function ensure_trades_reasoning_column($conn) {
@@ -45,14 +39,14 @@ $trade_success = null;
 // Handle all POST logic before any HTML output to allow for redirection.
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!isset($_SESSION['user_id']) || !isset($_GET['id'])) {
-        // If user is not logged in or market ID is missing, stop.
-        // This is a basic security check.
         header("Location: login.php");
         exit();
     }
 
-    $user_id = $_SESSION['user_id'];
+    $user_id = (int)$_SESSION['user_id'];
     $market_id = (int)$_GET['id'];
+    require_csrf("market.php?id={$market_id}");
+    $active_workspace_id = cb_get_active_workspace_id($conn, $user_id);
 
     $conn->begin_transaction();
     try {
@@ -64,10 +58,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception("Number of shares must be positive.");
             }
 
-            $market_stmt = $conn->prepare("SELECT * FROM prdct_markets WHERE market_id = ? FOR UPDATE");
-            $market_stmt->bind_param("i", $market_id);
+            $market_stmt = $conn->prepare("SELECT * FROM prdct_markets WHERE market_id = ? AND workspace_id = ? FOR UPDATE");
+            $market_stmt->bind_param("ii", $market_id, $active_workspace_id);
             $market_stmt->execute();
             $market_res = $market_stmt->get_result();
+            if ($market_res->num_rows === 0) {
+                $market_stmt->close();
+                throw new Exception("Market not found in this workspace.");
+            }
             $market_data = $market_res->fetch_assoc();
             $b = $market_data['b_value'];
             $current_shares = json_decode($market_data['outstanding_shares'], true);
@@ -82,12 +80,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception("This outcome has been invalidated and can no longer be traded.");
             }
 
-            $wallet_stmt = $conn->prepare("SELECT * FROM prdct_wallets WHERE user_id = ? FOR UPDATE");
-            $wallet_stmt->bind_param("i", $user_id);
+            $wallet_stmt = $conn->prepare("SELECT * FROM prdct_wallets WHERE user_id = ? AND workspace_id = ? FOR UPDATE");
+            $wallet_stmt->bind_param("ii", $user_id, $active_workspace_id);
             $wallet_stmt->execute();
             $wallet_res = $wallet_stmt->get_result();
             $wallet = $wallet_res->fetch_assoc();
-            $user_balance = $wallet['balance'];
+            $user_balance = $wallet ? (float)$wallet['balance'] : 0.0;
             $wallet_stmt->close();
 
             $cost_before = calculate_total_cost($current_shares, $b, $invalidated_outcomes);
@@ -100,14 +98,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception("Insufficient credits. Cost: " . number_format($trade_cost, 2) . " Credits, Available: " . number_format($user_balance, 2) . " Credits");
             }
 
-            $update_wallet_stmt = $conn->prepare("UPDATE prdct_wallets SET balance = balance - ? WHERE user_id = ?");
-            $update_wallet_stmt->bind_param("di", $trade_cost, $user_id);
+            $update_wallet_stmt = $conn->prepare("UPDATE prdct_wallets SET balance = balance - ? WHERE user_id = ? AND workspace_id = ?");
+            $update_wallet_stmt->bind_param("dii", $trade_cost, $user_id, $active_workspace_id);
             $update_wallet_stmt->execute();
             $update_wallet_stmt->close();
 
             $new_shares_json = json_encode($new_shares_list);
-            $update_market_stmt = $conn->prepare("UPDATE prdct_markets SET outstanding_shares = ? WHERE market_id = ?");
-            $update_market_stmt->bind_param("si", $new_shares_json, $market_id);
+            $update_market_stmt = $conn->prepare("UPDATE prdct_markets SET outstanding_shares = ? WHERE market_id = ? AND workspace_id = ?");
+            $update_market_stmt->bind_param("sii", $new_shares_json, $market_id, $active_workspace_id);
             $update_market_stmt->execute();
             $update_market_stmt->close();
 
@@ -115,10 +113,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $update_portfolio_stmt->bind_param("iiidi", $user_id, $market_id, $outcome_index, $num_shares, $num_shares);
             $update_portfolio_stmt->execute();
             $update_portfolio_stmt->close();
-
-            error_log("BUY - Shares Before: " . json_encode($current_shares));
-            error_log("BUY - Shares After: " . json_encode($new_shares_list));
-            error_log("BUY - Cost Before: " . $cost_before . ", Cost After: " . $cost_after . ", Trade Cost: " . $trade_cost);
 
             // Optional reasoning/thesis for the prediction
             $reasoning = isset($_POST['reasoning']) ? trim($_POST['reasoning']) : '';
@@ -147,21 +141,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception("Number of shares to sell must be greater than zero.");
             }
 
-            $portfolio_stmt = $conn->prepare("SELECT num_shares FROM prdct_portfolios WHERE user_id = ? AND market_id = ? AND outcome_index = ? FOR UPDATE");
-            $portfolio_stmt->bind_param("iii", $user_id, $market_id, $outcome_index);
-            $portfolio_stmt->execute();
-            $portfolio_res = $portfolio_stmt->get_result();
-            $portfolio_entry = $portfolio_res->fetch_assoc();
-            $portfolio_stmt->close();
-
-            if (!$portfolio_entry || $portfolio_entry['num_shares'] < $num_shares_to_sell) {
-                throw new Exception("You do not own enough shares to sell.");
-            }
-
-            $market_stmt = $conn->prepare("SELECT * FROM prdct_markets WHERE market_id = ? FOR UPDATE");
-            $market_stmt->bind_param("i", $market_id);
+            $market_stmt = $conn->prepare("SELECT * FROM prdct_markets WHERE market_id = ? AND workspace_id = ? FOR UPDATE");
+            $market_stmt->bind_param("ii", $market_id, $active_workspace_id);
             $market_stmt->execute();
             $market_res = $market_stmt->get_result();
+            if ($market_res->num_rows === 0) {
+                $market_stmt->close();
+                throw new Exception("Market not found in this workspace.");
+            }
             $market_data = $market_res->fetch_assoc();
             $b = $market_data['b_value'];
             $current_shares = json_decode($market_data['outstanding_shares'], true);
@@ -176,6 +163,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception("This outcome has been invalidated and can no longer be traded.");
             }
 
+            $portfolio_stmt = $conn->prepare("SELECT num_shares FROM prdct_portfolios WHERE user_id = ? AND market_id = ? AND outcome_index = ? FOR UPDATE");
+            $portfolio_stmt->bind_param("iii", $user_id, $market_id, $outcome_index);
+            $portfolio_stmt->execute();
+            $portfolio_res = $portfolio_stmt->get_result();
+            $portfolio_entry = $portfolio_res->fetch_assoc();
+            $portfolio_stmt->close();
+
+            if (!$portfolio_entry || $portfolio_entry['num_shares'] < $num_shares_to_sell) {
+                throw new Exception("You do not own enough shares to sell.");
+            }
+
             $cost_before = calculate_total_cost($current_shares, $b, $invalidated_outcomes);
             $new_shares_list = $current_shares;
             $new_shares_list[$outcome_index] -= $num_shares_to_sell;
@@ -183,14 +181,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $trade_cost = $cost_after - $cost_before;
             $payout_amount = -$trade_cost;
 
-            $update_wallet_stmt = $conn->prepare("UPDATE prdct_wallets SET balance = balance + ? WHERE user_id = ?");
-            $update_wallet_stmt->bind_param("di", $payout_amount, $user_id);
+            $update_wallet_stmt = $conn->prepare("UPDATE prdct_wallets SET balance = balance + ? WHERE user_id = ? AND workspace_id = ?");
+            $update_wallet_stmt->bind_param("dii", $payout_amount, $user_id, $active_workspace_id);
             $update_wallet_stmt->execute();
             $update_wallet_stmt->close();
 
             $new_shares_json = json_encode($new_shares_list);
-            $update_market_stmt = $conn->prepare("UPDATE prdct_markets SET outstanding_shares = ? WHERE market_id = ?");
-            $update_market_stmt->bind_param("si", $new_shares_json, $market_id);
+            $update_market_stmt = $conn->prepare("UPDATE prdct_markets SET outstanding_shares = ? WHERE market_id = ? AND workspace_id = ?");
+            $update_market_stmt->bind_param("sii", $new_shares_json, $market_id, $active_workspace_id);
             $update_market_stmt->execute();
             $update_market_stmt->close();
 
@@ -204,7 +202,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $delete_portfolio_stmt->execute();
             $delete_portfolio_stmt->close();
 
-            error_log("SELL - Cost Before: " . $cost_before . ", Cost After: " . $cost_after . ", Trade Cost: " . $trade_cost . ", Payout Amount: " . $payout_amount);
             $log_trade_stmt = $conn->prepare("INSERT INTO prdct_trades (user_id, market_id, outcome_index, trade_type, num_shares, trade_cost) VALUES (?, ?, ?, 'sell', ?, ?)");
             $log_trade_stmt->bind_param("iiidd", $user_id, $market_id, $outcome_index, $num_shares_to_sell, $payout_amount);
             $log_trade_stmt->execute();
@@ -214,7 +211,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         $conn->commit();
-        // After a successful trade, redirect to the same page to prevent form resubmission and show the portfolio.
         header("Location: market.php?id=$market_id&success=" . urlencode($trade_success) . "&tab=portfolio");
         exit();
 
@@ -224,21 +220,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// The header file now handles session start, user authentication, and fetching user/wallet data.
+// The header file now handles session start, user authentication, workspace init, and fetching user/wallet data.
 require_once 'header.php';
 
-// Fetch market details
+// Fetch market details (scoped to active workspace)
 if (!isset($_GET['id'])) {
     die("Market ID is required.");
 }
 $market_id = (int)$_GET['id'];
 
-$market_stmt = $conn->prepare("SELECT * FROM prdct_markets WHERE market_id = ?");
-$market_stmt->bind_param("i", $market_id);
+$market_stmt = $conn->prepare("SELECT * FROM prdct_markets WHERE market_id = ? AND workspace_id = ?");
+$market_stmt->bind_param("ii", $market_id, $active_workspace_id);
 $market_stmt->execute();
 $market_result = $market_stmt->get_result();
 if ($market_result->num_rows === 0) {
-    die("Market not found.");
+    die("Market not found in this workspace.");
 }
 $market = $market_result->fetch_assoc();
 $market_stmt->close();
@@ -386,18 +382,18 @@ for ($i = 0; $i < $num_outcomes; $i++) {
     $js_shares[$i] = $outstanding_shares[$i] ?? 0;
 }
 
-// Fetch sibling markets in the same category/series
+// Fetch sibling markets in the same category/series (scoped to active workspace)
 $sibling_markets = [];
 $market_category = trim($market['category'] ?? '');
 if (!empty($market_category)) {
     $sib_stmt = $conn->prepare("
         SELECT market_id, market_question, category, outcomes, outstanding_shares, b_value, status, created_at
         FROM prdct_markets
-        WHERE category = ? AND market_id != ? AND status = 'open'
+        WHERE workspace_id = ? AND category = ? AND market_id != ? AND status = 'open'
         ORDER BY market_id ASC
         LIMIT 8
     ");
-    $sib_stmt->bind_param("si", $market_category, $market_id);
+    $sib_stmt->bind_param("isi", $active_workspace_id, $market_category, $market_id);
     $sib_stmt->execute();
     $sib_res = $sib_stmt->get_result();
     while ($sib = $sib_res->fetch_assoc()) {
@@ -416,12 +412,12 @@ if (!empty($market_category)) {
     $sib_stmt->close();
 }
 
-// Check if this market belongs to an active tournament
+// Check if this market belongs to an active tournament in this workspace
 $active_market_comp = null;
 if (!empty($market_category)) {
     try {
-        $mc_stmt = $conn->prepare("SELECT * FROM prdct_competitions WHERE category = ? AND status = 'active' LIMIT 1");
-        $mc_stmt->bind_param("s", $market_category);
+        $mc_stmt = $conn->prepare("SELECT * FROM prdct_competitions WHERE workspace_id = ? AND category = ? AND status = 'active' LIMIT 1");
+        $mc_stmt->bind_param("is", $active_workspace_id, $market_category);
         $mc_stmt->execute();
         $row = $mc_stmt->get_result()->fetch_assoc();
         if ($row) {
@@ -440,7 +436,7 @@ if (!empty($market_category)) {
 
 ?>
 <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-    <a href="/prdct/" class="text-indigo-600 hover:text-indigo-800 inline-flex items-center text-sm font-medium">
+    <a href="/crystal-ballpark/" class="text-indigo-600 hover:text-indigo-800 inline-flex items-center text-sm font-medium">
         &larr; Back to all markets
     </a>
     <?php if (!empty($market_category)): ?>
@@ -570,9 +566,10 @@ if (!empty($market_category)) {
                                 </div>
                             <?php endif; ?>
 
-                            <?php if ($current_user['role'] === 'admin' && $market['status'] === 'open' && !$is_invalid): ?>
+                            <?php if ($is_workspace_admin && $market['status'] === 'open' && !$is_invalid): ?>
                                 <div class="mt-2 pt-2 border-t border-gray-100 text-right">
                                     <form action="invalidate_outcome.php" method="POST" onsubmit="return confirm('Are you sure you want to invalidate this outcome? This action cannot be undone.');" class="inline">
+                                        <?php echo csrf_field(); ?>
                                         <input type="hidden" name="market_id" value="<?php echo $market_id; ?>">
                                         <input type="hidden" name="outcome_index" value="<?php echo $index; ?>">
                                         <button type="submit" class="text-xs text-red-500 hover:text-red-700 font-medium">Admin: Invalidate Outcome</button>
@@ -653,6 +650,7 @@ if (!empty($market_category)) {
                 <!-- Buy / Predict Panel -->
                 <div id="action-panel-buy">
                     <form id="buy-form" action="market.php?id=<?php echo $market_id; ?>" method="POST" class="space-y-4">
+                        <?php echo csrf_field(); ?>
                         <div>
                             <label for="buy_outcome_index" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Target Outcome</label>
                             <select name="outcome_index" id="buy_outcome_index" class="block w-full pl-3 pr-10 py-2.5 text-sm bg-gray-50 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500">
@@ -740,6 +738,7 @@ if (!empty($market_category)) {
                 <!-- Sell Panel -->
                 <div id="action-panel-sell" class="hidden">
                     <form action="market.php?id=<?php echo $market_id; ?>" method="POST" class="space-y-4">
+                        <?php echo csrf_field(); ?>
                         <div>
                             <label for="sell_outcome_index" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Outcome to Sell</label>
                             <select name="outcome_index" id="sell_outcome_index" class="block w-full pl-3 pr-10 py-2.5 text-sm bg-gray-50 border border-gray-300 rounded-lg focus:ring-2 focus:ring-red-500 focus:border-red-500">
@@ -1014,13 +1013,14 @@ if (!empty($market_category)) {
     </div>
 <?php endif; ?>
 
-<?php if ($current_user['role'] === 'admin'): ?>
+<?php if ($is_workspace_admin): ?>
 <div class="mt-8 mb-10 space-y-6">
     <?php if ($market['status'] === 'open'): ?>
     <div class="bg-white p-6 rounded-xl shadow-md border-2 border-red-300">
         <h3 class="text-lg font-bold mb-2 text-red-700">Admin: Resolve Market</h3>
         <p class="text-xs text-gray-600 mb-4">Selecting the winning outcome pays 1.00 Credit per share to winning position holders. This action is irreversible.</p>
         <form action="resolve_market.php" method="POST" onsubmit="return confirm('Are you sure you want to resolve this market? This will distribute payouts immediately.');">
+            <?php echo csrf_field(); ?>
             <input type="hidden" name="market_id" value="<?php echo $market_id; ?>">
             <div class="mb-4">
                 <label for="winning_outcome_index" class="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1">Official Winning Outcome</label>
@@ -1046,6 +1046,7 @@ if (!empty($market_category)) {
                 </p>
             </div>
             <form action="delete_market.php" method="POST" onsubmit="return confirm('WARNING: Are you sure you want to permanently delete this market? If bets were made, forecasters will be refunded their credits. This cannot be undone.');">
+                <?php echo csrf_field(); ?>
                 <input type="hidden" name="market_id" value="<?php echo $market_id; ?>">
                 <button type="submit" name="delete_market" class="px-4 py-2.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg transition shadow-sm whitespace-nowrap">
                     🗑️ Delete Market

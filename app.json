@@ -1,0 +1,14 @@
+{
+  "app_slug": "crystal-ballpark",
+  "name": "Crystal Ballpark",
+  "tagline": "Multi-tenant play-money LMSR prediction markets for teams",
+  "category": "Cognitive Jamming",
+  "image_url": "assets/cards/crystal-ballpark.png",
+  "insight_text": "In meetings, optimistic forecasts cost nothing and skeptics stay quiet. Giving a team a play-money prediction market with automated LMSR odds rewards the people who actually know what's going to happen—and surfaces hidden risks weeks early.",
+  "what_it_does": "Crystal Ballpark lets teams run private, workspace-isolated prediction markets powered by Robin Hanson's Logarithmic Market Scoring Rule (LMSR), complete with live probability charts, trade reasoning feeds, market proposals, series competitions, portfolios, and leaderboards.",
+  "how_it_works": "Sign in via passwordless magic link, create a workspace or join one with an invite code, and trade outcome shares using play-money credits. Automated LMSR pricing keeps every market continuously liquid while workspace admins resolve outcomes and settle payouts.",
+  "version": "2.0.0",
+  "status": "live",
+  "github_link": "https://github.com/thescovells/crystal-ballpark",
+  "live_link": "https://scovell.xyz/crystal-ballpark/"
+}

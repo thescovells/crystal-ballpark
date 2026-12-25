@@ -1,8 +1,11 @@
-# PRDCT — Subdirectory Security & Isolation (/prdct/)
+# Crystal Ballpark — Subdirectory Security & Isolation (/crystal-ballpark/)
 Options -Indexes
 
-# Prevent direct HTTP access to sensitive DB config, setup scripts, SQL, docs, and dotfiles
-<FilesMatch "^(db_connect\.php|session_init\.php|setup_user\.php|config(\.local|\.example)?\.php|.*\.(sql|md)|\..*)$">
+RewriteEngine On
+RewriteRule (^|/)\.(git|env|vscode) - [F,L]
+
+# Prevent direct HTTP access to sensitive DB config, setup scripts, SQL, SQLite, docs, logs, and dotfiles
+<FilesMatch "^(db_connect\.php|session_init\.php|setup_user\.php|config.*\.php|.*\.(sql|sqlite.*|md|log)|\..*)$">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>
@@ -11,3 +14,9 @@ Options -Indexes
         Deny from all
     </IfModule>
 </FilesMatch>
+
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>

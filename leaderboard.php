@@ -1,20 +1,22 @@
 <?php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-error_reporting(E_ALL);
-
-require_once 'header.php'; // Includes db_connect.php, lmsr.php, authentication, navigation
+require_once 'header.php'; // Includes db_connect.php, lmsr.php, authentication, workspace, navigation
 
 function get_leaderboard_display_name($name, $email) {
     return get_user_display_name($name, $email);
 }
 
-// 1. Fetch all users and their liquid wallet balances
-$users_res = $conn->query("
-    SELECT u.user_id, u.name, u.email, u.role, u.created_at, COALESCE(w.balance, 0) as wallet_balance
-    FROM prdct_users u
-    LEFT JOIN prdct_wallets w ON u.user_id = w.user_id
+// 1. Fetch workspace members and their workspace-scoped wallet balances
+$users_stmt = $conn->prepare("
+    SELECT u.user_id, u.name, u.email, wm.role, u.created_at, COALESCE(w.balance, ?) as wallet_balance
+    FROM prdct_workspace_members wm
+    JOIN prdct_users u ON wm.user_id = u.user_id
+    LEFT JOIN prdct_wallets w ON u.user_id = w.user_id AND w.workspace_id = ?
+    WHERE wm.workspace_id = ?
 ");
+$ws_default_bal = (float)($active_workspace['default_balance'] ?? 1000.00);
+$users_stmt->bind_param("dii", $ws_default_bal, $active_workspace_id, $active_workspace_id);
+$users_stmt->execute();
+$users_res = $users_stmt->get_result();
 
 $users_data = [];
 while ($row = $users_res->fetch_assoc()) {
@@ -37,13 +39,17 @@ while ($row = $users_res->fetch_assoc()) {
         'total_volume' => 0.0
     ];
 }
+$users_stmt->close();
 
-// 2. Fetch current prices for all open markets to mark positions to market
-$open_markets_res = $conn->query("
+// 2. Fetch current prices for all open markets in this workspace
+$open_m_stmt = $conn->prepare("
     SELECT market_id, outstanding_shares, b_value, invalidated_outcomes 
     FROM prdct_markets 
-    WHERE status = 'open'
+    WHERE workspace_id = ? AND status = 'open'
 ");
+$open_m_stmt->bind_param("i", $active_workspace_id);
+$open_m_stmt->execute();
+$open_markets_res = $open_m_stmt->get_result();
 
 $open_market_prices = [];
 while ($m = $open_markets_res->fetch_assoc()) {
@@ -55,14 +61,18 @@ while ($m = $open_markets_res->fetch_assoc()) {
         $open_market_prices[$mid] = get_current_prices($shares, $b, $invalidated);
     }
 }
+$open_m_stmt->close();
 
-// 3. Mark open positions to market for each user
-$open_portfolios_res = $conn->query("
+// 3. Mark open positions to market for each user in this workspace
+$open_p_stmt = $conn->prepare("
     SELECT p.user_id, p.market_id, p.outcome_index, p.num_shares 
     FROM prdct_portfolios p 
     JOIN prdct_markets m ON p.market_id = m.market_id 
-    WHERE m.status = 'open' AND p.num_shares > 0
+    WHERE m.workspace_id = ? AND m.status = 'open' AND p.num_shares > 0
 ");
+$open_p_stmt->bind_param("i", $active_workspace_id);
+$open_p_stmt->execute();
+$open_portfolios_res = $open_p_stmt->get_result();
 
 while ($p = $open_portfolios_res->fetch_assoc()) {
     $uid = (int)$p['user_id'];
@@ -75,22 +85,26 @@ while ($p = $open_portfolios_res->fetch_assoc()) {
         $users_data[$uid]['open_portfolio_value'] += ($shares * $price);
     }
 }
+$open_p_stmt->close();
 
-// 4. Calculate resolved market accuracy (win rate)
-// Find all resolved markets
-$resolved_markets_res = $conn->query("
+// 4. Calculate resolved market accuracy (win rate) in this workspace
+$res_m_stmt = $conn->prepare("
     SELECT market_id, winning_outcome_index 
     FROM prdct_markets 
-    WHERE status = 'resolved' AND winning_outcome_index IS NOT NULL
+    WHERE workspace_id = ? AND status = 'resolved' AND winning_outcome_index IS NOT NULL
 ");
+$res_m_stmt->bind_param("i", $active_workspace_id);
+$res_m_stmt->execute();
+$resolved_markets_res = $res_m_stmt->get_result();
 
 $resolved_markets = [];
 while ($rm = $resolved_markets_res->fetch_assoc()) {
     $resolved_markets[(int)$rm['market_id']] = (int)$rm['winning_outcome_index'];
 }
+$res_m_stmt->close();
 
 if (!empty($resolved_markets)) {
-    $market_ids_str = implode(',', array_keys($resolved_markets));
+    $market_ids_str = implode(',', array_map('intval', array_keys($resolved_markets)));
     $resolved_portfolios_res = $conn->query("
         SELECT user_id, market_id, outcome_index, SUM(num_shares) as total_shares 
         FROM prdct_portfolios 
@@ -131,13 +145,17 @@ if (!empty($resolved_markets)) {
     }
 }
 
-// 5. Query trade statistics (prediction count and volume)
-$trades_stats_res = $conn->query("
-    SELECT user_id, COUNT(*) as total_predictions, COALESCE(SUM(trade_cost), 0) as total_volume 
-    FROM prdct_trades 
-    WHERE trade_type = 'buy' 
-    GROUP BY user_id
+// 5. Query trade statistics (prediction count and volume) scoped to this workspace
+$ts_stmt = $conn->prepare("
+    SELECT t.user_id, COUNT(*) as total_predictions, COALESCE(SUM(t.trade_cost), 0) as total_volume 
+    FROM prdct_trades t
+    JOIN prdct_markets m ON t.market_id = m.market_id
+    WHERE m.workspace_id = ? AND t.trade_type = 'buy' 
+    GROUP BY t.user_id
 ");
+$ts_stmt->bind_param("i", $active_workspace_id);
+$ts_stmt->execute();
+$trades_stats_res = $ts_stmt->get_result();
 
 while ($ts = $trades_stats_res->fetch_assoc()) {
     $uid = (int)$ts['user_id'];
@@ -146,9 +164,10 @@ while ($ts = $trades_stats_res->fetch_assoc()) {
         $users_data[$uid]['total_volume'] = (float)$ts['total_volume'];
     }
 }
+$ts_stmt->close();
 
-// 6. Compute final Net Worth and Profit relative to 1,000 baseline
-$starting_baseline = 1000.00;
+// 6. Compute final Net Worth and Profit relative to workspace default balance
+$starting_baseline = $ws_default_bal;
 foreach ($users_data as $uid => &$u) {
     $u['net_worth'] = $u['wallet_balance'] + $u['open_portfolio_value'];
     $u['profit'] = $u['net_worth'] - $starting_baseline;
